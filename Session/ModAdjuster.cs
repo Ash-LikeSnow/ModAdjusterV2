@@ -9,6 +9,8 @@ using ModAdjusterV2.Definitions.Blocks;
 using VRage.ObjectBuilders;
 using System.Collections.Generic;
 using VRage.Collections;
+using System.Linq;
+using static VRage.Game.MyObjectBuilder_CubeBlockDefinition;
 
 namespace ModAdjusterV2.Session
 {
@@ -20,12 +22,19 @@ namespace ModAdjusterV2.Session
         internal static string ModPath;
 
         private readonly HashSet<string> _clearedClasses = new HashSet<string>();
+        public static HashSet<MyDefinitionId> _integrityComponents = new HashSet<MyDefinitionId>();
+        public static HashSet<MyBlueprintDefinition> _alteredPrereqs = new HashSet<MyBlueprintDefinition>();
+
 
         public override void LoadData()
         {
             ModPath = ModContext.ModPath;
             Logs.InitLogs();
             LoadAdjusterDefs();
+            if (_integrityComponents.Count > 0)
+                AdjustRatiosForModifiedComponent();
+            if (_alteredPrereqs.Count > 0)
+                AdjustInputConstraints();
         }
 
         public override void BeforeStart()
@@ -36,6 +45,8 @@ namespace ModAdjusterV2.Session
         protected override void UnloadData()
         {
             _clearedClasses.Clear();
+            _integrityComponents.Clear();
+            _alteredPrereqs.Clear();
             Logs.Close();
         }
 
@@ -120,6 +131,86 @@ namespace ModAdjusterV2.Session
             
             ImportCategoryClasses(definitions.CategoryClasses, modPath);
             ImportClassEntries(definitions.BlueprintClassEntries);
+        }
+
+        private void AdjustInputConstraints()
+        {
+            foreach (var rawDef in MyDefinitionManager.Static.GetAllDefinitions())
+            {
+                if (rawDef is MyProductionBlockDefinition)
+                {
+                    var prodDef = rawDef as MyProductionBlockDefinition;
+                    var inputConstraint = prodDef.InputInventoryConstraint;
+                    foreach (var bpClass in prodDef.BlueprintClasses)
+                        foreach (var bp in bpClass)
+                            if (_alteredPrereqs.Contains(bp))
+                                foreach (var prereq in bp.Prerequisites)
+                                    if (!inputConstraint.Check(prereq.Id))
+                                        inputConstraint.Add(prereq.Id);
+                }
+            }
+        }
+
+        private void AdjustRatiosForModifiedComponent()
+        {
+            foreach (var rawDef in MyDefinitionManager.Static.GetAllDefinitions())
+            {
+                if (rawDef is MyCubeBlockDefinition)
+                {
+                    var def = rawDef as MyCubeBlockDefinition;
+                    if (def == null || def.Components == null || def.Components.Length == 0)
+                        continue;
+
+                    if (def.CriticalGroup > def.Components.Length - 1)
+                    {
+                        Logs.WriteLine($"Error with {def.Id}, CriticalGroup index ({def.CriticalGroup}) outside Components list length ({def.Components.Length})\n Check that the CriticalComponent is actually in the component list");
+                        continue;
+                    }
+
+                    var update = false;
+                    var ob = (MyObjectBuilder_CubeBlockDefinition)def.GetObjectBuilder();
+                    float criticalIntegrity = 0f;
+                    float ownershipIntegrity = 0f;
+                    float integrity = 0f;
+                    var criticalComp = def.Components[def.CriticalGroup];
+                    var criticalCompIndex = 0;
+
+                    foreach (var component in def.Components)
+                    {
+                        if (_integrityComponents.Contains(component.Definition.Id))
+                            update = true;
+                        if (component.Definition.Id.SubtypeName == "Computer" && ownershipIntegrity == 0f)
+                        {
+                            ownershipIntegrity = integrity + (float)component.Definition.MaxIntegrity;
+                        }
+                        integrity += (float)(component.Count * component.Definition.MaxIntegrity);
+                        if (component == criticalComp)
+                        {
+                            if (criticalCompIndex == def.CriticalGroup)
+                            {
+                                criticalIntegrity = integrity - (float)component.Definition.MaxIntegrity;
+                            }
+                        }
+                        criticalCompIndex++;
+                    }
+                    if (update)
+                    {
+                        def.MaxIntegrity = integrity;
+                        var buildProgressChange = def.BuildProgressModels != null && def.BuildProgressModels.Count() > 0;
+                        var newCriticalIntegrityRatio = criticalIntegrity / def.MaxIntegrity;
+                        if (!buildProgressChange && def.CriticalIntegrityRatio > 0)
+                        {
+                            var ratioChange = newCriticalIntegrityRatio / def.CriticalIntegrityRatio;
+                            foreach (var model in def.BuildProgressModels)
+                            {
+                                model.BuildRatioUpperBound *= ratioChange;
+                            }
+                        }
+                        def.CriticalIntegrityRatio = newCriticalIntegrityRatio;
+                        def.OwnershipIntegrityRatio = ownershipIntegrity / def.MaxIntegrity;
+                    }
+                }
+            }
         }
 
 
